@@ -1,0 +1,86 @@
+sc-acl 0.1.0 - Alert Clusterer
+
+Introduction
+------------
+sc-acl groups repeated low-value alerts so that the few that matter stand
+out. Internet scanners, noisy rules and routine jobs raise the same
+alerts every day; sc-acl learns those patterns and folds them away, and
+shows everything new, rare or serious.
+
+It reads alert JSON lines: Suricata EVE alerts, Wazuh alerts.json, and
+sc-mww and sc-oec output. It works in three explainable steps:
+
+  1. Alert groups. Alerts from one source host within --window seconds
+     (default 300) of its first alert form a group: signatures seen,
+     alert count, destination ports, targets, highest severity.
+  2. Clusters. Each group is compared with every known cluster by the
+     Jaccard similarity of its signature set and the cluster's core
+     signatures (those seen in at least half of the cluster's groups).
+     If the best similarity is --threshold (default 0.5) or more, the
+     group joins that cluster; otherwise it starts a new one. Clusters
+     are kept in a state file (--state) and reused on the next run.
+  3. Labels. A group that joins a cluster with at least --min-size
+     (default 5) earlier groups is "frequent/low-importance". Everything
+     else is "new/rare - look at this", with the reason:
+       - new pattern: matches no known cluster
+       - rare: the cluster has seen only a few groups
+       - contains a high or critical alert (always shown, even when the
+         rest of the group is frequent)
+
+By default only "look at this" groups are printed; --all also prints
+frequent ones. --report prints the top clusters (size, common signatures,
+example hosts, first and last seen, label) and the list to look at.
+
+Design notes
+------------
+
+  - Alerts are grouped per source host, groups are clustered by
+    signature overlap (Jaccard), and frequent clusters mark alerts of
+    low importance. State is kept across runs in a file.
+  - A group with any high or critical alert is never folded away.
+  - Limits of 0.1.0: clusters do not age out; ports and targets are
+    shown but not used for similarity; all input is read before
+    grouping, so very large files need memory.
+
+Status
+------
+0.1.0 is tested with sample alerts on a workstation. It has not yet
+been run on live Suricata or Wazuh alerts or deployed on the testbed.
+
+Availability and licence
+------------------------
+sc-acl is distributed under the Apache
+License, Version 2.0 (see the file COPYING).
+
+Installation
+------------
+sc-acl needs Python 3.8 or newer and nothing else (standard library only).
+
+  install -m 0755 sc-acl /usr/local/bin/sc-acl
+  install -d /var/lib/sc-acl
+
+To run the tests:
+
+  cd sc-acl && python3 -m unittest discover -s tests -v
+
+Usage
+-----
+  sc-acl [-s STATE] [-w SECONDS] [-t SIMILARITY] [-m GROUPS] [--all]
+         [--report [--top N]] [--format both|json|text] [FILE ...]
+
+  -s, --state      cluster state file (read at start, saved at end)
+  -w, --window     seconds per alert group (default 300)
+  -t, --threshold  Jaccard similarity to join a cluster (default 0.5)
+  -m, --min-size   groups before a cluster is frequent (default 5)
+  --all            also print frequent groups
+  --report         summary: top clusters and the groups to look at
+  --version, -h    version and help
+
+Example, once a day on yesterday's alerts:
+
+  sc-acl -s /var/lib/sc-acl/state.json --report eve.json.1 alerts.json.1
+
+Citing sc-acl
+-------------
+If you use sc-acl in research, please cite it (see CITATION.cff, or
+"Cite this repository" on GitHub). Each release has its own DOI.

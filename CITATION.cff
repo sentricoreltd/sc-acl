@@ -1,0 +1,13 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "sc-acl: Alert Clusterer"
+abstract: "Rule-based, explainable clustering of IDS and SIEM alerts (Suricata EVE, Wazuh) per host, marking frequent low-importance alert groups while always showing rare, new, high and critical ones."
+type: software
+authors:
+  - family-names: Abdi
+    given-names: Abdiaziz
+    affiliation: Sentricore Limited
+version: 0.1.0
+date-released: 2026-12-22
+license: Apache-2.0
+keywords: [alert clustering, intrusion detection, Suricata, Wazuh, SOC]

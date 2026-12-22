@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+#
+# sc-acl - Alert Clusterer
+# Copyright (C) 2026 Sentricore Limited
+# Licensed under the Apache License, Version 2.0 (see COPYING).
+#
+# Groups repeated low-value alerts so that the few that matter stand out.
+# Idea from SCAS by Risto Vaarandi, made simpler and explainable:
+#   1. alerts from one source host within a time window form an alert group
+#      (signatures, count, ports, targets, highest severity)
+#   2. groups are clustered by Jaccard similarity of their signature sets
+#      against each cluster's core signatures; clusters persist in a state
+#      file between runs
+#   3. a group that joins a frequent cluster is "frequent/low-importance";
+#      a group in a new or rare cluster, or any group with a high or
+#      critical alert, is "new/rare - look at this" and is never hidden.
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime
+
+VERSION = "0.1.0"
+SEV = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+LOOK = "new/rare - look at this"
+FREQ = "frequent/low-importance"
+
+
+# ---------------------------------------------------------------- input
+
+def parse_ts(v):
+    if v is None:
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        pass
+    s = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", str(v).replace("Z", "+00:00"))
+    try:
+        return datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return None
+
+
+def wazuh_sev(level):
+    level = int(level or 0)
+    return "critical" if level >= 13 else "high" if level >= 10 else \
+        "medium" if level >= 7 else "low"
+
+
+def normalise(rec):
+    """Return an alert dict (ts, src, dst, port, sig, sev) or None."""
+    a = None
+    if rec.get("event_type") == "alert" and "alert" in rec:      # Suricata EVE
+        al = rec["alert"]
+        a = {"ts": rec.get("timestamp"), "src": rec.get("src_ip"),
+             "dst": rec.get("dest_ip"), "port": rec.get("dest_port"),
+             "sig": al.get("signature", "sid %s" % al.get("signature_id")),
+             "sev": {1: "high", 2: "medium"}.get(al.get("severity"), "low")}
+    elif isinstance(rec.get("rule"), dict) and "agent" in rec:    # Wazuh
+        r, agent, data = rec["rule"], rec.get("agent", {}), rec.get("data", {})
+        a = {"ts": rec.get("timestamp"),
+             "src": data.get("srcip") or agent.get("ip"),
+             "dst": data.get("dstip") or agent.get("ip"),
+             "port": data.get("dstport"),
+             "sig": "wazuh %s: %s" % (r.get("id"), r.get("description", "")),
+             "sev": wazuh_sev(r.get("level"))}
+    elif rec.get("tool") == "sc-mww":
+        a = {"ts": rec.get("ts"), "src": rec.get("src"), "dst": rec.get("dst"),
+             "port": 502, "sig": rec.get("rule"), "sev": rec.get("severity", "medium")}
+    elif rec.get("tool") == "sc-oec":
+        key = rec.get("key", {})
+        a = {"ts": rec.get("ts"), "src": key.get("host") or key.get("plc"),
+             "dst": key.get("plc"), "port": None,
+             "sig": "incident " + str(rec.get("incident")),
+             "sev": rec.get("severity", "high")}
+    if not a or not a["src"]:
+        return None
+    a["ts"] = parse_ts(a["ts"])
+    if a["ts"] is None:
+        a["ts"] = time.time()
+    if a["sev"] not in SEV:
+        a["sev"] = "medium"
+    return a
+
+
+# ---------------------------------------------------------------- groups
+
+def new_group(a):
+    return {"src": a["src"], "first": a["ts"], "last": a["ts"], "count": 0,
+            "sigs": set(), "ports": set(), "targets": set(), "sev": "low"}
+
+
+def add(g, a):
+    g["last"] = max(g["last"], a["ts"])
+    g["count"] += 1
+    g["sigs"].add(a["sig"])
+    if a["port"] is not None:
+        g["ports"].add(str(a["port"]))
+    if a["dst"]:
+        g["targets"].add(a["dst"])
+    if SEV[a["sev"]] > SEV[g["sev"]]:
+        g["sev"] = a["sev"]
+
+
+def make_groups(alerts, window):
+    """Alerts from one source within `window` seconds of the group's first
+    alert form one group. Returns groups in the order they close."""
+    open_, done = {}, []
+    for a in sorted(alerts, key=lambda x: x["ts"]):
+        g = open_.get(a["src"])
+        if g and a["ts"] - g["first"] > window:
+            done.append(g)
+            g = None
+        if g is None:
+            g = open_[a["src"]] = new_group(a)
+        add(g, a)
+    done.extend(sorted(open_.values(), key=lambda g: g["first"]))
+    return done
+
+
+# ---------------------------------------------------------------- clusters
+
+def jaccard(a, b):
+    return len(a & b) / len(a | b) if a or b else 1.0
+
+
+def core(c):
+    """Signatures seen in at least half of the cluster's groups."""
+    return {s for s, n in c["sigs"].items() if n * 2 >= c["groups"]}
+
+
+class Clusterer:
+    def __init__(self, state=None, threshold=0.5, min_size=5):
+        self.threshold = threshold
+        self.min_size = min_size
+        st = state or {}
+        self.next_id = st.get("next_id", 1)
+        self.clusters = st.get("clusters", [])
+
+    def state(self):
+        return {"tool": "sc-acl", "version": VERSION, "next_id": self.next_id,
+                "clusters": self.clusters}
+
+    def place(self, g):
+        """Put a group in a cluster; return the decision dict."""
+        best, score = None, 0.0
+        for c in self.clusters:
+            s = jaccard(g["sigs"], core(c))
+            if s > score:
+                best, score = c, s
+        if best is None or score < self.threshold:
+            best = {"id": self.next_id, "groups": 0, "alerts": 0, "sigs": {},
+                    "hosts": [], "first": g["first"], "last": g["last"]}
+            self.next_id += 1
+            self.clusters.append(best)
+            reason = "new pattern: matches no known cluster"
+            score = None
+        else:
+            reason = None
+        size_before = best["groups"]
+        best["groups"] += 1
+        best["alerts"] += g["count"]
+        for s in g["sigs"]:
+            best["sigs"][s] = best["sigs"].get(s, 0) + 1
+        if g["src"] not in best["hosts"] and len(best["hosts"]) < 5:
+            best["hosts"].append(g["src"])
+        best["first"] = min(best["first"], g["first"])
+        best["last"] = max(best["last"], g["last"])
+
+        if SEV[g["sev"]] >= SEV["high"]:
+            label, reason = LOOK, "contains a %s alert" % g["sev"]
+        elif reason:
+            label = LOOK
+        elif size_before < self.min_size:
+            label = LOOK
+            reason = "rare: cluster %d has seen only %d earlier group(s)" % (
+                best["id"], size_before)
+        else:
+            label = FREQ
+            reason = "like %d earlier groups in cluster %d (similarity %.2f)" % (
+                size_before, best["id"], score)
+        return {"tool": "sc-acl", "version": VERSION, "label": label,
+                "reason": reason, "cluster": best["id"], "src": g["src"],
+                "first": g["first"], "last": g["last"], "count": g["count"],
+                "severity": g["sev"], "signatures": sorted(g["sigs"]),
+                "ports": sorted(g["ports"]), "targets": sorted(g["targets"])}
+
+
+def cluster_label(c, min_size):
+    return FREQ if c["groups"] >= min_size else LOOK
+
+
+# ---------------------------------------------------------------- output
+
+def stamp(ts):
+    return time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(ts))
+
+
+def readable(d):
+    return "%s %s: %d alert(s) %s..%s, cluster %d, %s. Signatures: %s" % (
+        "LOOK" if d["label"] == LOOK else "quiet", d["src"], d["count"],
+        stamp(d["first"]), stamp(d["last"]), d["cluster"], d["reason"],
+        "; ".join(d["signatures"]))
+
+
+def report(cl, decisions, top):
+    out = ["# sc-acl %s report: %d groups this run, %d clusters known"
+           % (VERSION, len(decisions), len(cl.clusters))]
+    out.append("")
+    out.append("## Top clusters")
+    for c in sorted(cl.clusters, key=lambda c: -c["groups"])[:top]:
+        out.append("cluster %d [%s] size %d groups, %d alerts, %s..%s"
+                   % (c["id"], cluster_label(c, cl.min_size), c["groups"],
+                      c["alerts"], stamp(c["first"]), stamp(c["last"])))
+        out.append("  common signatures: %s" % "; ".join(sorted(core(c))))
+        out.append("  example hosts: %s" % ", ".join(c["hosts"]))
+    looks = [d for d in decisions if d["label"] == LOOK]
+    out.append("")
+    out.append("## Look at this (%d)" % len(looks))
+    out += [readable(d) for d in looks]
+    quiet = len(decisions) - len(looks)
+    out.append("")
+    out.append("%d frequent group(s) folded into known clusters." % quiet)
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        prog="sc-acl",
+        description="Alert Clusterer: group repeated low-value alerts (Suricata "
+                    "EVE, Wazuh, sc-mww, sc-oec) so that new, rare and high "
+                    "alerts stand out.",
+        epilog="Example: sc-acl -s /var/lib/sc-acl/state.json --report "
+               "/var/log/suricata/eve.json")
+    p.add_argument("files", nargs="*", default=["-"],
+                   help="JSON-line alert files (default: standard input)")
+    p.add_argument("-s", "--state", help="cluster state file (read, then saved)")
+    p.add_argument("-w", "--window", type=float, default=300,
+                   help="seconds per alert group (default 300)")
+    p.add_argument("-t", "--threshold", type=float, default=0.5,
+                   help="Jaccard similarity to join a cluster (default 0.5)")
+    p.add_argument("-m", "--min-size", type=int, default=5,
+                   help="groups before a cluster counts as frequent (default 5)")
+    p.add_argument("--all", action="store_true",
+                   help="also print frequent (quiet) groups")
+    p.add_argument("--report", action="store_true",
+                   help="print a summary report instead of one line per group")
+    p.add_argument("--top", type=int, default=10, help="clusters in report")
+    p.add_argument("--format", choices=["both", "json", "text"], default="both")
+    p.add_argument("--version", action="version", version="sc-acl " + VERSION)
+    args = p.parse_args(argv)
+    if not 0 < args.threshold <= 1:
+        p.error("--threshold must be in (0, 1]")
+
+    state = None
+    if args.state and os.path.exists(args.state):
+        try:
+            with open(args.state, encoding="utf-8") as fh:
+                state = json.load(fh)
+        except (OSError, ValueError) as e:
+            print("sc-acl: cannot read state: %s" % e, file=sys.stderr)
+            return 2
+
+    alerts = []
+    try:
+        for f in args.files:
+            fh = sys.stdin if f == "-" else open(f, encoding="utf-8")
+            with fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        a = normalise(json.loads(line))
+                    except (ValueError, AttributeError):
+                        continue
+                    if a:
+                        alerts.append(a)
+    except OSError as e:
+        print("sc-acl: %s" % e, file=sys.stderr)
+        return 2
+
+    cl = Clusterer(state, args.threshold, args.min_size)
+    decisions = [cl.place(g) for g in make_groups(alerts, args.window)]
+
+    if args.report:
+        print(report(cl, decisions, args.top))
+    else:
+        for d in decisions:
+            if d["label"] == FREQ and not args.all:
+                continue
+            if args.format in ("both", "json"):
+                print(json.dumps(d))
+            if args.format in ("both", "text"):
+                print(readable(d))
+
+    if args.state:
+        tmp = args.state + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(cl.state(), fh, indent=1, sort_keys=True)
+        os.replace(tmp, args.state)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

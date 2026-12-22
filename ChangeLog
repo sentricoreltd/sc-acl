@@ -1,0 +1,8 @@
+--- version 0.1.0
+
+* first release. Alert groups per source host and time window from
+  Suricata EVE, Wazuh, sc-mww and sc-oec JSON; clustering by Jaccard
+  similarity of signature sets against cluster core signatures; state
+  file reused across runs; labels frequent/low-importance and new/rare -
+  look at this with a one-line reason; high and critical alerts never
+  hidden; summary report. Tests.

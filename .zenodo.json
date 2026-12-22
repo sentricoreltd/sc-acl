@@ -1,0 +1,20 @@
+{
+  "title": "sc-acl: Alert Clusterer",
+  "upload_type": "software",
+  "description": "Rule-based, explainable clustering of IDS and SIEM alerts (Suricata EVE, Wazuh) per host, marking frequent low-importance alert groups while always showing rare, new, high and critical ones.",
+  "creators": [
+    {
+      "name": "Abdi, Abdiaziz",
+      "affiliation": "Sentricore Limited"
+    }
+  ],
+  "license": "Apache-2.0",
+  "keywords": [
+    "alert clustering",
+    "intrusion detection",
+    "Suricata",
+    "Wazuh",
+    "SOC"
+  ],
+  "access_right": "open"
+}
